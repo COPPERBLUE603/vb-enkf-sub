@@ -169,21 +169,21 @@ public:
     MatrixXd generateState(double mix_perturb = 0.0) {
         MatrixXd state(state_dim_full_, 1);
         SobolGenerator gen(20);
-        #pragma omp parallel for collapse(2)
+        double mix_factor = 1.0 + mix_perturb;
         for (int s = 0; s < num_subchannels_; ++s) {
             for (int z = 0; z < num_axial_nodes_; ++z) {
-                // 温度：550-800K，轴向递增
+                // 温度：550-800K，轴向递增（输入参数扰动影响温度）
                 int t_idx = getStateIndex(s, z, T);
-                double T_val = T_min + 30.0 * z + 20.0 * gen.next();
+                double T_val = T_min + 30.0 * z + 20.0 * gen.next() * mix_factor;
                 state(t_idx, 0) = std::clamp(T_val, T_min, T_max);
 
                 // 流量：1.0-1.5 kg/(m²·s)，受混合系数影响
                 int g_idx = getStateIndex(s, z, G);
-                state(g_idx, 0) = 1.0 + 0.5 * gen.next() * (1 + mix_perturb);
+                state(g_idx, 0) = 1.0 + 0.5 * gen.next() * mix_factor;
 
-                // 比热容：4180±5%
+                // 比热容：4180±5%（输入参数扰动轻微影响）
                 int cp_idx = getStateIndex(s, z, CP);
-                state(cp_idx, 0) = cp_coolant_ * (0.95 + 0.1 * gen.next());
+                state(cp_idx, 0) = cp_coolant_ * (0.95 + 0.1 * gen.next()) * (1.0 + 0.02 * mix_perturb);
             }
         }
         return state;
@@ -346,6 +346,10 @@ private:
     MatrixXd H_;
     const double residual_threshold_ = 5e-3;
     const double PICP_target_ = 0.95;
+    const int enkfi_iters_ = 3;
+    const double param_sigma_ = 0.5;
+    const double residual_noise_scale_ = 0.05;
+    const double inflation_ = 0.02;
 
     // Q变分近似更新（物理残差驱动）
     MatrixXd updateQVariational(const MatrixXd& X_f) {
@@ -466,14 +470,40 @@ public:
             unsigned int seed = i + std::chrono::system_clock::now().time_since_epoch().count();
             std::mt19937 rng(seed);
             std::normal_distribution<double> normal_dist(0.0, 1.0);
+            std::normal_distribution<double> param_dist(0.0, param_sigma_);
 
             VectorXd base_state = X_prev.col(i); // 【修改点2】基于上一步演化，而不是 generateState 重新生成
-            
+
+            // 输入参数不确定性：混合系数/物性扰动（过程噪声的一部分）
+            double mix_perturb = param_dist(rng);
+            double temp_factor = 1.0 + 0.02 * mix_perturb;
+            double flow_factor = 1.0 + 0.05 * mix_perturb;
+            double cp_factor = 1.0 + 0.01 * mix_perturb;
+            for (int s = 0; s < model_.num_subchannels_; ++s) {
+                for (int z = 0; z < model_.num_axial_nodes_; ++z) {
+                    int t_idx = model_.getStateIndex(s, z, SubchannelModel::T);
+                    int g_idx = model_.getStateIndex(s, z, SubchannelModel::G);
+                    int cp_idx = model_.getStateIndex(s, z, SubchannelModel::CP);
+                    base_state(t_idx) *= temp_factor;
+                    base_state(g_idx) *= flow_factor;
+                    base_state(cp_idx) *= cp_factor;
+                }
+            }
+
             VectorXd noise = VectorXd::Zero(state_dim_);
             for (int row = 0; row < state_dim_; ++row) {
                 // 读取 Q_base 对角线元素作为方差基准
                 double sigma = std::sqrt(Q_base_(row, row));
                 noise(row) = sigma * normal_dist(rng);
+            }
+
+            // 数值不确定性：守恒残差驱动的噪声（过程噪声的一部分）
+            VectorXd mass_res = model_.computeMassResidual(base_state);
+            for (int s = 0; s < model_.num_subchannels_; ++s) {
+                for (int z = 0; z < model_.num_axial_nodes_; ++z) {
+                    int flow_idx = model_.getStateIndex(s, z, SubchannelModel::G);
+                    noise(flow_idx) += residual_noise_scale_ * mass_res(s);
+                }
             }
 
             // 对敏感变量（温度/流量）额外增加扰动，防止坍缩
@@ -487,43 +517,51 @@ public:
         // Q 根据当前的物理残差进行膨胀 (Inflation)
         MatrixXd Q = updateQVariational(X_f); 
 
-        // 2. 计算预测协方差
-        VectorXd X_f_mean = X_f.rowwise().mean();
-        MatrixXd X_f_prime = X_f.colwise() - X_f_mean;
-        // P_f 用于计算 K，不需要显式加 Q，因为 X_f 里的噪声已经包含了 Q 的信息
-        MatrixXd P_f = (X_f_prime * X_f_prime.transpose()) / (ensemble_size_ - 1); 
-        // 如果样本方差过小，强行叠加 Q 保证 K 不为 0
-        P_f += Q * 0.1; 
+        // 2. 预测集合已包含过程噪声，在迭代更新中再行估计协方差
 
-        // 3. 观测预测与新息计算
-        MatrixXd Y_f(obs_dim_, ensemble_size_);
-        #pragma omp parallel for
-        for (int i = 0; i < ensemble_size_; ++i) {
-            Y_f.col(i) = H_ * X_f.col(i);
-        }
-        MatrixXd innov = y_obs.replicate(1, ensemble_size_) - Y_f;
-        double innov_norm = innov.norm() / innov.size();
+        // 3-5. VB-ENKF + ENKFI 迭代反演更新
+        MatrixXd X_iter = X_f;
+        MatrixXd R = S_R_prior_;
+        double nu_R_iter = nu_R_prior_;
+        MatrixXd S_R_iter = S_R_prior_;
+        double nu_R_post = nu_R_prior_;
+        MatrixXd S_R_post = S_R_prior_;
+        for (int iter = 0; iter < enkfi_iters_; ++iter) {
+            VectorXd X_iter_mean = X_iter.rowwise().mean();
+            MatrixXd X_iter_prime = X_iter.colwise() - X_iter_mean;
+            MatrixXd P_iter = (X_iter_prime * X_iter_prime.transpose()) / (ensemble_size_ - 1);
+            P_iter += Q * 0.1;
 
-        // 4. 观测噪声R抽样（VB核心）
-        auto [nu_R_post, S_R_post] = InverseWishart::updatePosterior(nu_R_prior_, S_R_prior_, innov, ensemble_size_);
-        MatrixXd R = InverseWishart::sample(nu_R_post, S_R_post, innov_norm);
-
-        // 5. 卡尔曼更新 (只更新敏感子空间)
-        MatrixXd K = P_f * H_.transpose() * (H_ * P_f * H_.transpose() + R).inverse();
-        K *= bias_factor;
-
-        #pragma omp parallel for
-        for (int i = 0; i < ensemble_size_; ++i) {
-            VectorXd dx = K * innov.col(i);
-            
-            // 【修改点3】子空间更新：只允许观测修正高敏感状态
-            // 防止 5 个观测强行更新 135 个状态导致非物理的“拉平”
-            for (int row : sensitive_rows) {
-                X_f(row, i) += dx(row);
+            MatrixXd Y_iter(obs_dim_, ensemble_size_);
+            #pragma omp parallel for
+            for (int i = 0; i < ensemble_size_; ++i) {
+                Y_iter.col(i) = H_ * X_iter.col(i);
             }
-            // 非敏感状态保持预测值（或者只接受很小的修正）
+            MatrixXd innov = y_obs.replicate(1, ensemble_size_) - Y_iter;
+            double innov_norm = innov.norm() / innov.size();
+
+            std::tie(nu_R_post, S_R_post) = InverseWishart::updatePosterior(nu_R_iter, S_R_iter, innov, ensemble_size_);
+            R = InverseWishart::sample(nu_R_post, S_R_post, innov_norm);
+
+            MatrixXd K = P_iter * H_.transpose() * (H_ * P_iter * H_.transpose() + R).inverse();
+            double damp = 1.0 / static_cast<double>(iter + 1);
+            K *= bias_factor * damp;
+
+            #pragma omp parallel for
+            for (int i = 0; i < ensemble_size_; ++i) {
+                VectorXd dx = K * innov.col(i);
+                for (int row : sensitive_rows) {
+                    X_iter(row, i) += dx(row);
+                }
+            }
+
+            VectorXd mean_iter = X_iter.rowwise().mean();
+            X_iter = mean_iter.replicate(1, ensemble_size_) + (X_iter.colwise() - mean_iter) * (1.0 + inflation_);
+
+            nu_R_iter = nu_R_post;
+            S_R_iter = S_R_post;
         }
-        MatrixXd X_a = X_f;
+        MatrixXd X_a = X_iter;
 
         // 6. 物理投影 (只做截断)
         X_a = applyPhysProjection(X_a);
